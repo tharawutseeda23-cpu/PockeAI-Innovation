@@ -29,7 +29,7 @@
 // 1. USER CONFIGURATION
 // ============================================================
 
-const char* GROQ_API_KEY = "PASTE_YOUR_GROQ_API_KEY_HERE";
+const char* GROQ_API_KEY = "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";
 const char* GROQ_MODEL = "openai/gpt-oss-20b";
 
 const char* DEVICE_NAME = "PockeAI";
