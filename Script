@@ -1,0 +1,1602 @@
+//  LAST UPDATED: 12 DEC 2026
+
+/*
+  POCKEAI - GROQ EDITION
+  Board: ESP32 DevKit V1 (30-pin)
+  Display: ST7789 320x170 landscape
+  Controls: Analog joystick
+  Network: Wi-Fi + Captive Portal
+  AI: Groq Chat Completions API
+
+  Required libraries:
+  - Adafruit GFX
+  - Adafruit ST7735 and ST7789
+  - ArduinoJson
+*/
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <Preferences.h>
+#include <ArduinoJson.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7789.h>
+
+// ============================================================
+// 1. USER CONFIGURATION
+// ============================================================
+
+const char* GROQ_API_KEY = "PASTE_YOUR_GROQ_API_KEY_HERE";
+const char* GROQ_MODEL = "openai/gpt-oss-20b";
+
+const char* DEVICE_NAME = "PockeAI";
+const char* PORTAL_SSID = "PockeAI-Setup";
+const char* PORTAL_PASSWORD = "pockeai123";
+
+// ============================================================
+// 2. HARDWARE CONFIGURATION
+// ============================================================
+
+// TFT display
+#define TFT_CS       5
+#define TFT_DC       27
+#define TFT_RST      4
+#define TFT_SCLK     18
+#define TFT_MOSI     23
+
+// Joystick
+#define JOY_X        34
+#define JOY_Y        35
+#define JOY_SW       25
+
+// Buzzer
+#define BUZZER_PIN   26
+
+// RGB LED - Common Cathode
+#define LED_RED      16
+#define LED_GREEN    17
+#define LED_BLUE     21
+
+// Battery voltage measurement
+#define BATTERY_ADC  32
+
+// Set this to 1 if your battery voltage divider
+// uses two equal-value resistors.
+#define BATTERY_DIVIDER_RATIO 2.0f
+
+// ADC calibration
+#define ADC_REFERENCE_VOLTAGE 3.3f
+#define ADC_MAX_VALUE         4095.0f
+
+// ============================================================
+// 3. DISPLAY AND COLOR CONFIGURATION
+// ============================================================
+
+#define SCREEN_WIDTH  320
+#define SCREEN_HEIGHT 170
+
+#define COLOR_BG       0x0841
+#define COLOR_PANEL    0x18E3
+#define COLOR_PANEL2   0x2124
+#define COLOR_ORANGE   0xF9A6
+#define COLOR_ACCENT   0xFC60
+#define COLOR_WHITE    0xFFFF
+#define COLOR_MUTED    0xAD55
+#define COLOR_BLACK    0x0000
+#define COLOR_GREEN    0x07E0
+#define COLOR_YELLOW   0xFFE0
+#define COLOR_RED      0xF800
+
+Adafruit_ST7789 tft(TFT_CS, TFT_DC, TFT_RST);
+
+// ============================================================
+// 4. APPLICATION OBJECTS
+// ============================================================
+
+Preferences preferences;
+WebServer portalServer(80);
+DNSServer dnsServer;
+
+// ============================================================
+// 5. APPLICATION STATE
+// ============================================================
+
+enum ScreenState {
+  SCREEN_HOME,
+  SCREEN_KEYBOARD,
+  SCREEN_ANSWER,
+  SCREEN_WIFI_MENU,
+  SCREEN_PORTAL
+};
+
+ScreenState currentScreen = SCREEN_HOME;
+
+bool portalActive = false;
+bool wifiConnecting = false;
+
+String questionText = "";
+String answerText = "";
+String savedSSID = "";
+
+int answerScroll = 0;
+int homeSelection = 0;
+int wifiSelection = 0;
+
+const char* homeItems[] = {
+  "Ask PockeAI",
+  "Wi-Fi Menu",
+  "Connect Wi-Fi"
+};
+
+const int HOME_ITEM_COUNT = 3;
+
+// ============================================================
+// 6. JOYSTICK CONFIGURATION
+// ============================================================
+
+const int JOY_CENTER_X = 2048;
+const int JOY_CENTER_Y = 2048;
+const int JOY_DEADZONE = 850;
+
+const unsigned long JOY_INITIAL_DELAY = 420;
+const unsigned long JOY_REPEAT_INTERVAL = 130;
+
+int joystickDirection = 0;
+unsigned long joystickPressedAt = 0;
+unsigned long joystickLastRepeat = 0;
+
+int lastJoyX = 0;
+int lastJoyY = 0;
+
+// ============================================================
+// 7. BUTTON CONFIGURATION
+// ============================================================
+
+bool buttonWasDown = false;
+bool longPressHandled = false;
+
+unsigned long buttonDownAt = 0;
+
+const unsigned long LONG_PRESS_TIME = 1200;
+
+// ============================================================
+// 8. LED CONFIGURATION
+// ============================================================
+
+int ledBrightness = 0;
+int ledTargetBrightness = 180;
+
+unsigned long lastLedUpdate = 0;
+
+const unsigned long LED_FADE_INTERVAL = 8;
+
+// ============================================================
+// 9. BATTERY CONFIGURATION
+// ============================================================
+
+float batteryVoltage = 0.0f;
+int batteryPercent = 0;
+
+unsigned long lastBatteryUpdate = 0;
+
+const unsigned long BATTERY_UPDATE_INTERVAL = 1500;
+
+// ============================================================
+// 10. KEYBOARD CONFIGURATION
+// ============================================================
+
+const char keyboardChars[] =
+  "abcdefghijklmnopqrstuvwxyz"
+  "0123456789"
+  " .,!?@#-_";
+
+const int KEY_COUNT = sizeof(keyboardChars) - 1;
+
+int keyboardCursor = 0;
+
+const int KEYBOARD_COLUMNS = 10;
+
+// ============================================================
+// 11. UTILITY FUNCTIONS
+// ============================================================
+
+void beep(int frequency = 1800, int duration = 35) {
+  tone(BUZZER_PIN, frequency, duration);
+}
+
+void drawText(
+  int x,
+  int y,
+  const String& text,
+  uint16_t color,
+  uint8_t size = 1
+) {
+  tft.setTextSize(size);
+  tft.setTextColor(color, COLOR_BG);
+  tft.setCursor(x, y);
+  tft.print(text);
+}
+
+void drawCenteredText(
+  int y,
+  const String& text,
+  uint16_t color,
+  uint8_t size = 1
+) {
+  tft.setTextSize(size);
+
+  int16_t x1, y1;
+  uint16_t w, h;
+
+  tft.getTextBounds(text, 0, y, &x1, &y1, &w, &h);
+
+  int x = (SCREEN_WIDTH - w) / 2;
+
+  tft.setTextColor(color, COLOR_BG);
+  tft.setCursor(x, y);
+  tft.print(text);
+}
+
+void drawHeader(const String& title) {
+  tft.fillRect(0, 0, SCREEN_WIDTH, 25, COLOR_PANEL);
+
+  drawText(7, 8, title, COLOR_ORANGE, 1);
+
+  drawBatteryBar();
+}
+
+void drawFooter(const String& text) {
+  tft.fillRect(
+    0,
+    SCREEN_HEIGHT - 19,
+    SCREEN_WIDTH,
+    19,
+    COLOR_PANEL
+  );
+
+  drawText(
+    7,
+    SCREEN_HEIGHT - 13,
+    text,
+    COLOR_MUTED,
+    1
+  );
+}
+
+void showMessage(
+  const String& title,
+  const String& message
+) {
+  tft.fillScreen(COLOR_BG);
+
+  drawCenteredText(48, title, COLOR_ORANGE, 2);
+  drawCenteredText(90, message, COLOR_WHITE, 1);
+}
+
+// ============================================================
+// 12. BATTERY MONITOR
+// ============================================================
+
+float readBatteryVoltage() {
+  uint32_t total = 0;
+
+  for (int i = 0; i < 12; i++) {
+    total += analogRead(BATTERY_ADC);
+    delayMicroseconds(150);
+  }
+
+  float average = total / 12.0f;
+
+  float adcVoltage =
+    (average / ADC_MAX_VALUE) *
+    ADC_REFERENCE_VOLTAGE;
+
+  return adcVoltage * BATTERY_DIVIDER_RATIO;
+}
+
+int voltageToPercent(float voltage) {
+  if (voltage >= 4.20f) return 100;
+  if (voltage <= 3.30f) return 0;
+
+  float percent =
+    ((voltage - 3.30f) / (4.20f - 3.30f)) * 100.0f;
+
+  return constrain((int)percent, 0, 100);
+}
+
+uint16_t getBatteryColor(int percent) {
+  if (percent >= 60) return COLOR_GREEN;
+  if (percent >= 30) return COLOR_YELLOW;
+  if (percent >= 15) return COLOR_ACCENT;
+
+  return COLOR_RED;
+}
+
+void updateBattery() {
+  if (millis() - lastBatteryUpdate <
+      BATTERY_UPDATE_INTERVAL) {
+    return;
+  }
+
+  lastBatteryUpdate = millis();
+
+  batteryVoltage = readBatteryVoltage();
+  batteryPercent = voltageToPercent(batteryVoltage);
+}
+
+void drawBatteryBar() {
+  int x = 7;
+  int y = 7;
+
+  int width = 34;
+  int height = 12;
+
+  uint16_t batteryColor =
+    getBatteryColor(batteryPercent);
+
+  tft.drawRoundRect(
+    x,
+    y,
+    width,
+    height,
+    3,
+    COLOR_WHITE
+  );
+
+  tft.fillRect(
+    x + width,
+    y + 3,
+    3,
+    6,
+    COLOR_WHITE
+  );
+
+  int innerWidth = 28;
+
+  int fillWidth =
+    map(batteryPercent, 0, 100, 0, innerWidth);
+
+  tft.fillRect(
+    x + 3,
+    y + 3,
+    innerWidth,
+    6,
+    COLOR_PANEL
+  );
+
+  if (fillWidth > 0) {
+    tft.fillRect(
+      x + 3,
+      y + 3,
+      fillWidth,
+      6,
+      batteryColor
+    );
+  }
+}
+
+// ============================================================
+// 13. ORANGE STATUS LED
+// ============================================================
+
+void setStatusLed(bool enabled) {
+  ledTargetBrightness = enabled ? 180 : 0;
+}
+
+void updateStatusLed() {
+  if (millis() - lastLedUpdate < LED_FADE_INTERVAL) {
+    return;
+  }
+
+  lastLedUpdate = millis();
+
+  if (ledBrightness < ledTargetBrightness) {
+    ledBrightness++;
+  }
+  else if (ledBrightness > ledTargetBrightness) {
+    ledBrightness--;
+  }
+
+  // Red + green creates orange.
+  // Blue remains completely disabled.
+  analogWrite(LED_RED, ledBrightness);
+  analogWrite(LED_GREEN, ledBrightness / 3);
+  analogWrite(LED_BLUE, 0);
+}
+
+// ============================================================
+// 14. JOYSTICK INPUT
+// ============================================================
+
+int readJoystickDirection() {
+  int x = analogRead(JOY_X);
+  int y = analogRead(JOY_Y);
+
+  int dx = x - JOY_CENTER_X;
+  int dy = y - JOY_CENTER_Y;
+
+  if (abs(dx) < JOY_DEADZONE &&
+      abs(dy) < JOY_DEADZONE) {
+    return 0;
+  }
+
+  if (abs(dx) > abs(dy)) {
+    return dx < 0 ? 1 : 2;
+  }
+
+  return dy < 0 ? 3 : 4;
+}
+
+bool joystickRepeatEvent() {
+  int direction = readJoystickDirection();
+
+  if (direction == 0) {
+    joystickDirection = 0;
+    return false;
+  }
+
+  if (direction != joystickDirection) {
+    joystickDirection = direction;
+    joystickPressedAt = millis();
+    joystickLastRepeat = millis();
+
+    return true;
+  }
+
+  unsigned long heldTime =
+    millis() - joystickPressedAt;
+
+  if (heldTime < JOY_INITIAL_DELAY) {
+    return false;
+  }
+
+  if (millis() - joystickLastRepeat >=
+      JOY_REPEAT_INTERVAL) {
+    joystickLastRepeat = millis();
+    return true;
+  }
+
+  return false;
+}
+
+// ============================================================
+// 15. WIFI CREDENTIAL STORAGE
+// ============================================================
+
+void loadWiFiCredentials() {
+  preferences.begin("pockeai", true);
+
+  savedSSID = preferences.getString("ssid", "");
+
+  preferences.end();
+}
+
+void saveWiFiCredentials(
+  const String& ssid,
+  const String& password
+) {
+  preferences.begin("pockeai", false);
+
+  preferences.putString("ssid", ssid);
+  preferences.putString("password", password);
+
+  preferences.end();
+
+  savedSSID = ssid;
+}
+
+String getSavedPassword() {
+  preferences.begin("pockeai", true);
+
+  String password =
+    preferences.getString("password", "");
+
+  preferences.end();
+
+  return password;
+}
+
+void clearWiFiCredentials() {
+  preferences.begin("pockeai", false);
+
+  preferences.remove("ssid");
+  preferences.remove("password");
+
+  preferences.end();
+
+  savedSSID = "";
+}
+
+// ============================================================
+// 16. WIFI CONNECTION
+// ============================================================
+
+bool connectToWiFi(
+  const String& ssid,
+  const String& password,
+  unsigned long timeout = 15000
+) {
+  WiFi.mode(WIFI_AP_STA);
+
+  WiFi.disconnect(false, false);
+
+  WiFi.begin(ssid.c_str(), password.c_str());
+
+  unsigned long startTime = millis();
+
+  while (millis() - startTime < timeout) {
+    if (WiFi.status() == WL_CONNECTED) {
+      return true;
+    }
+
+    delay(100);
+    updateStatusLed();
+  }
+
+  return false;
+}
+
+void autoConnectWiFi() {
+  loadWiFiCredentials();
+
+  if (savedSSID.length() == 0) {
+    Serial.println("No saved Wi-Fi network.");
+    return;
+  }
+
+  String password = getSavedPassword();
+
+  Serial.println("Connecting to saved Wi-Fi...");
+
+  if (connectToWiFi(savedSSID, password)) {
+    Serial.println("Wi-Fi connected.");
+    Serial.println(WiFi.localIP());
+  }
+  else {
+    Serial.println("Saved Wi-Fi connection failed.");
+  }
+}
+
+// ============================================================
+// 17. CAPTIVE PORTAL HTML
+// ============================================================
+
+String makePortalPage() {
+  String html;
+
+  html.reserve(5000);
+
+  html += F(
+    "<!DOCTYPE html><html><head>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>PockeAI Wi-Fi Setup</title>"
+    "<style>"
+    "body{background:#0a0a0a;color:#fff;"
+    "font-family:Arial,sans-serif;padding:20px;margin:0}"
+    ".box{max-width:420px;margin:35px auto;"
+    "background:#1e1e1e;padding:24px;border-radius:16px}"
+    "h1{color:#ff6b00;margin-top:0}"
+    "p{color:#bbb}"
+    "select,input,button{width:100%;box-sizing:border-box;"
+    "padding:13px;margin:9px 0;border-radius:8px;"
+    "border:1px solid #444;font-size:16px}"
+    "select,input{background:#121212;color:white}"
+    "button{background:#f55036;color:white;"
+    "border:0;font-weight:bold}"
+    "</style></head><body>"
+    "<div class='box'>"
+    "<h1>PockeAI</h1>"
+    "<p>Connect your device to a Wi-Fi network.</p>"
+    "<form action='/connect' method='POST'>"
+    "<label>Available networks</label>"
+    "<select id='ssid' name='ssid' required>"
+  );
+
+  int networkCount = WiFi.scanNetworks();
+
+  for (int i = 0; i < networkCount; i++) {
+    String ssid = WiFi.SSID(i);
+
+    if (ssid.length() == 0) continue;
+
+    html += "<option value='";
+    html += ssid;
+    html += "'>";
+    html += ssid;
+    html += " (";
+    html += String(WiFi.RSSI(i));
+    html += " dBm)</option>";
+  }
+
+  html += F(
+    "</select>"
+    "<label>Wi-Fi password</label>"
+    "<input name='password' type='password' "
+    "placeholder='Enter password'>"
+    "<button type='submit'>Connect</button>"
+    "</form>"
+    "<p>After connecting, this setup network will close.</p>"
+    "</div></body></html>"
+  );
+
+  return html;
+}
+
+// ============================================================
+// 18. CAPTIVE PORTAL HANDLERS
+// ============================================================
+
+void handlePortalRoot() {
+  portalServer.send(
+    200,
+    "text/html",
+    makePortalPage()
+  );
+}
+
+void handlePortalConnect() {
+  String ssid = portalServer.arg("ssid");
+  String password = portalServer.arg("password");
+
+  if (ssid.length() == 0) {
+    portalServer.send(
+      400,
+      "text/plain",
+      "Invalid Wi-Fi network."
+    );
+
+    return;
+  }
+
+  portalServer.send(
+    200,
+    "text/html",
+    "<html><body style='background:#0a0a0a;"
+    "color:white;font-family:Arial;padding:25px'>"
+    "<h2 style='color:#ff6b00'>Connecting...</h2>"
+    "<p>Please wait. Keep this page open.</p>"
+    "</body></html>"
+  );
+
+  delay(250);
+
+  Serial.println("Connecting to selected network...");
+
+  if (connectToWiFi(ssid, password, 20000)) {
+    saveWiFiCredentials(ssid, password);
+
+    Serial.println("Wi-Fi credentials saved.");
+
+    portalServer.stop();
+    dnsServer.stop();
+
+    WiFi.softAPdisconnect(true);
+
+    portalActive = false;
+    currentScreen = SCREEN_HOME;
+
+    showHomeScreen();
+  }
+  else {
+    portalServer.send(
+      200,
+      "text/plain",
+      "Connection failed. Please reopen the setup portal."
+    );
+
+    Serial.println("Wi-Fi connection failed.");
+  }
+}
+
+void handlePortalNotFound() {
+  portalServer.sendHeader(
+    "Location",
+    String("http://") + WiFi.softAPIP().toString(),
+    true
+  );
+
+  portalServer.send(302, "text/plain", "");
+}
+
+// ============================================================
+// 19. START WIFI CAPTIVE PORTAL
+// ============================================================
+
+void startWiFiPortal() {
+  if (portalActive) return;
+
+  Serial.println("Starting Wi-Fi setup portal.");
+
+  currentScreen = SCREEN_PORTAL;
+
+  tft.fillScreen(COLOR_BG);
+
+  drawHeader("WIFI SETUP");
+
+  drawCenteredText(
+    48,
+    "Connect your phone to:",
+    COLOR_WHITE
+  );
+
+  drawCenteredText(
+    75,
+    PORTAL_SSID,
+    COLOR_ORANGE,
+    2
+  );
+
+  drawCenteredText(
+    108,
+    "Password: pockeai123",
+    COLOR_MUTED
+  );
+
+  drawCenteredText(
+    135,
+    "Open 192.168.4.1",
+    COLOR_WHITE
+  );
+
+  WiFi.mode(WIFI_AP_STA);
+
+  WiFi.softAP(
+    PORTAL_SSID,
+    PORTAL_PASSWORD
+  );
+
+  delay(250);
+
+  IPAddress apIP = WiFi.softAPIP();
+
+  dnsServer.start(
+    53,
+    "*",
+    apIP
+  );
+
+  portalServer.on("/", HTTP_GET, handlePortalRoot);
+
+  portalServer.on(
+    "/connect",
+    HTTP_POST,
+    handlePortalConnect
+  );
+
+  portalServer.onNotFound(handlePortalNotFound);
+
+  portalServer.begin();
+
+  portalActive = true;
+}
+
+// ============================================================
+// 20. PORTAL SERVICE
+// ============================================================
+
+void serviceWiFiPortal() {
+  if (!portalActive) return;
+
+  dnsServer.processNextRequest();
+  portalServer.handleClient();
+}
+
+// ============================================================
+// 21. GROQ API
+// ============================================================
+
+String askGroq(const String& question) {
+  if (WiFi.status() != WL_CONNECTED) {
+    return "Wi-Fi is not connected. Please connect to a network first.";
+  }
+
+  if (String(GROQ_API_KEY).length() < 20 ||
+      String(GROQ_API_KEY) ==
+      "PASTE_YOUR_GROQ_API_KEY_HERE") {
+    return "Missing Groq API key. Please configure your API key.";
+  }
+
+  WiFiClientSecure secureClient;
+
+  // Prototype configuration.
+  // For production, validate the server certificate.
+  secureClient.setInsecure();
+
+  HTTPClient http;
+
+  http.setConnectTimeout(20000);
+  http.setTimeout(60000);
+
+  const char* endpoint =
+    "https://api.groq.com/openai/v1/chat/completions";
+
+  if (!http.begin(secureClient, endpoint)) {
+    return "Could not initialize HTTPS connection.";
+  }
+
+  http.addHeader(
+    "Authorization",
+    String("Bearer ") + GROQ_API_KEY
+  );
+
+  http.addHeader(
+    "Content-Type",
+    "application/json"
+  );
+
+  http.addHeader(
+    "Accept",
+    "application/json"
+  );
+
+  DynamicJsonDocument requestDoc(4096);
+
+  requestDoc["model"] = GROQ_MODEL;
+
+  requestDoc["max_completion_tokens"] = 300;
+
+  JsonArray messages =
+    requestDoc.createNestedArray("messages");
+
+  JsonObject systemMessage =
+    messages.createNestedObject();
+
+  systemMessage["role"] = "system";
+
+  systemMessage["content"] =
+    "You are PockeAI, a helpful portable study assistant. "
+    "Give accurate, clear, educational answers. "
+    "Use simple English. Keep answers concise and suitable "
+    "for a small handheld display. Use short paragraphs. "
+    "If you are unsure, say so. Do not invent facts.";
+
+  JsonObject userMessage =
+    messages.createNestedObject();
+
+  userMessage["role"] = "user";
+  userMessage["content"] = question;
+
+  String requestBody;
+
+  serializeJson(requestDoc, requestBody);
+
+  const int maxAttempts = 3;
+
+  String result = "";
+
+  for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+    Serial.print("Groq request attempt: ");
+    Serial.println(attempt);
+
+    int httpCode = http.POST(requestBody);
+
+    if (httpCode == 200) {
+      String response = http.getString();
+
+      DynamicJsonDocument responseDoc(24576);
+
+      DeserializationError error =
+        deserializeJson(responseDoc, response);
+
+      if (error) {
+        result = "Could not read the AI response.";
+        break;
+      }
+
+      result = responseDoc["choices"][0]
+        ["message"]["content"].as<String>();
+
+      if (result.length() == 0) {
+        result = "The AI returned an empty response.";
+      }
+
+      break;
+    }
+
+    String errorBody = http.getString();
+
+    Serial.print("HTTP status: ");
+    Serial.println(httpCode);
+
+    Serial.println(errorBody);
+
+    if (httpCode == 401) {
+      result = "API authentication failed. Check your Groq API key.";
+      break;
+    }
+
+    if (httpCode == 403) {
+      result = "API access denied. Check your account and model access.";
+      break;
+    }
+
+    if (httpCode == 400) {
+      result = "Invalid API request. Check the model and request format.";
+      break;
+    }
+
+    bool retryable =
+      httpCode == 0 ||
+      httpCode == 408 ||
+      httpCode == 429 ||
+      httpCode == 500 ||
+      httpCode == 502 ||
+      httpCode == 503 ||
+      httpCode == 504;
+
+    if (!retryable) {
+      result = "Groq API error: HTTP " + String(httpCode);
+      break;
+    }
+
+    if (attempt < maxAttempts) {
+      unsigned long waitTime =
+        attempt == 1 ? 2500 : 5000;
+
+      unsigned long startWait = millis();
+
+      while (millis() - startWait < waitTime) {
+        updateStatusLed();
+        delay(10);
+      }
+    }
+    else {
+      result = "Groq service is temporarily unavailable. Please try again.";
+    }
+  }
+
+  http.end();
+
+  return result;
+}
+
+// ============================================================
+// 22. TEXT WRAPPING
+// ============================================================
+
+const int MAX_ANSWER_LINES = 100;
+
+String answerLines[MAX_ANSWER_LINES];
+int answerLineCount = 0;
+
+void buildAnswerLines() {
+  answerLineCount = 0;
+
+  String currentLine = "";
+
+  for (int i = 0; i < answerText.length(); i++) {
+    char c = answerText[i];
+
+    if (c == '\r') continue;
+
+    if (c == '\n') {
+      if (answerLineCount < MAX_ANSWER_LINES) {
+        answerLines[answerLineCount++] = currentLine;
+      }
+
+      currentLine = "";
+      continue;
+    }
+
+    String testLine = currentLine + c;
+
+    if (testLine.length() > 43) {
+      if (answerLineCount < MAX_ANSWER_LINES) {
+        answerLines[answerLineCount++] = currentLine;
+      }
+
+      currentLine = String(c);
+    }
+    else {
+      currentLine = testLine;
+    }
+  }
+
+  if (currentLine.length() > 0 &&
+      answerLineCount < MAX_ANSWER_LINES) {
+    answerLines[answerLineCount++] = currentLine;
+  }
+}
+
+// ============================================================
+// 23. ANSWER SCREEN
+// ============================================================
+
+void drawAnswerScreen() {
+  tft.fillScreen(COLOR_BG);
+
+  drawHeader("POCKEAI / ANSWER");
+
+  int visibleLines = 8;
+
+  for (int i = 0; i < visibleLines; i++) {
+    int index = answerScroll + i;
+
+    if (index >= answerLineCount) break;
+
+    drawText(
+      8,
+      34 + (i * 15),
+      answerLines[index],
+      COLOR_WHITE
+    );
+  }
+
+  drawFooter("UP/DOWN: Scroll   PRESS: Home");
+}
+
+void showAnswer() {
+  buildAnswerLines();
+
+  answerScroll = 0;
+
+  currentScreen = SCREEN_ANSWER;
+
+  drawAnswerScreen();
+}
+
+void scrollAnswer(int direction) {
+  int maxScroll =
+    max(0, answerLineCount - 8);
+
+  answerScroll += direction;
+
+  answerScroll = constrain(
+    answerScroll,
+    0,
+    maxScroll
+  );
+
+  drawAnswerScreen();
+}
+
+// ============================================================
+// 24. KEYBOARD SCREEN
+// ============================================================
+
+void drawKeyboardScreen() {
+  tft.fillScreen(COLOR_BG);
+
+  drawHeader("ASK POCKEAI");
+
+  tft.fillRoundRect(
+    7,
+    31,
+    306,
+    34,
+    5,
+    COLOR_PANEL
+  );
+
+  String displayQuestion = questionText;
+
+  if (displayQuestion.length() > 45) {
+    displayQuestion =
+      displayQuestion.substring(
+        displayQuestion.length() - 45
+      );
+  }
+
+  drawText(
+    13,
+    43,
+    displayQuestion,
+    COLOR_WHITE
+  );
+
+  for (int i = 0; i < KEY_COUNT; i++) {
+    int col = i % KEYBOARD_COLUMNS;
+    int row = i / KEYBOARD_COLUMNS;
+
+    int x = 8 + col * 30;
+    int y = 73 + row * 21;
+
+    uint16_t bg =
+      i == keyboardCursor ?
+      COLOR_ORANGE :
+      COLOR_PANEL;
+
+    tft.fillRoundRect(
+      x,
+      y,
+      26,
+      18,
+      3,
+      bg
+    );
+
+    tft.setTextColor(
+      i == keyboardCursor ?
+      COLOR_BLACK :
+      COLOR_WHITE
+    );
+
+    tft.setCursor(x + 9, y + 5);
+    tft.print(keyboardChars[i]);
+  }
+
+  drawFooter("PRESS: Select   HOLD: Wi-Fi Setup");
+}
+
+void handleKeyboardMove(int direction) {
+  int col = keyboardCursor % KEYBOARD_COLUMNS;
+  int row = keyboardCursor / KEYBOARD_COLUMNS;
+
+  if (direction == 1) col--;
+  if (direction == 2) col++;
+  if (direction == 3) row--;
+  if (direction == 4) row++;
+
+  int maxRows =
+    (KEY_COUNT + KEYBOARD_COLUMNS - 1) /
+    KEYBOARD_COLUMNS;
+
+  col = constrain(col, 0, KEYBOARD_COLUMNS - 1);
+  row = constrain(row, 0, maxRows - 1);
+
+  int nextIndex =
+    row * KEYBOARD_COLUMNS + col;
+
+  if (nextIndex >= KEY_COUNT) {
+    nextIndex = KEY_COUNT - 1;
+  }
+
+  keyboardCursor = nextIndex;
+
+  drawKeyboardScreen();
+}
+
+void handleKeyboardSelect() {
+  if (keyboardCursor < 0 ||
+      keyboardCursor >= KEY_COUNT) {
+    return;
+  }
+
+  if (questionText.length() < 180) {
+    questionText += keyboardChars[keyboardCursor];
+  }
+
+  beep();
+
+  drawKeyboardScreen();
+}
+
+// ============================================================
+// 25. HOME SCREEN
+// ============================================================
+
+void drawHomeScreen() {
+  tft.fillScreen(COLOR_BG);
+
+  drawHeader("POCKEAI");
+
+  drawText(
+    9,
+    35,
+    "PORTABLE AI STUDY ASSISTANT",
+    COLOR_MUTED
+  );
+
+  for (int i = 0; i < HOME_ITEM_COUNT; i++) {
+    int y = 60 + i * 30;
+
+    uint16_t bg =
+      i == homeSelection ?
+      COLOR_ORANGE :
+      COLOR_PANEL;
+
+    tft.fillRoundRect(
+      8,
+      y,
+      304,
+      24,
+      5,
+      bg
+    );
+
+    tft.setTextColor(
+      i == homeSelection ?
+      COLOR_BLACK :
+      COLOR_WHITE
+    );
+
+    tft.setCursor(18, y + 8);
+    tft.print(homeItems[i]);
+  }
+
+  drawFooter(
+    WiFi.status() == WL_CONNECTED ?
+    "Wi-Fi Connected   PRESS: Select" :
+    "Wi-Fi Offline   PRESS: Select"
+  );
+}
+
+void showHomeScreen() {
+  currentScreen = SCREEN_HOME;
+  drawHomeScreen();
+}
+
+// ============================================================
+// 26. WIFI MENU
+// ============================================================
+
+void drawWiFiMenu() {
+  tft.fillScreen(COLOR_BG);
+
+  drawHeader("WIFI MENU");
+
+  String items[] = {
+    "Connect Wi-Fi",
+    "Reconnect Saved Wi-Fi",
+    "Forget Saved Wi-Fi",
+    "Back"
+  };
+
+  for (int i = 0; i < 4; i++) {
+    int y = 38 + i * 29;
+
+    uint16_t bg =
+      i == wifiSelection ?
+      COLOR_ORANGE :
+      COLOR_PANEL;
+
+    tft.fillRoundRect(
+      8,
+      y,
+      304,
+      23,
+      5,
+      bg
+    );
+
+    tft.setTextColor(
+      i == wifiSelection ?
+      COLOR_BLACK :
+      COLOR_WHITE
+    );
+
+    tft.setCursor(17, y + 7);
+    tft.print(items[i]);
+  }
+
+  drawFooter("UP/DOWN: Move   PRESS: Select");
+}
+
+void openWiFiMenu() {
+  currentScreen = SCREEN_WIFI_MENU;
+  wifiSelection = 0;
+
+  drawWiFiMenu();
+}
+
+void handleWiFiMenuSelect() {
+  switch (wifiSelection) {
+    case 0:
+      startWiFiPortal();
+      break;
+
+    case 1: {
+      showMessage("WIFI", "Reconnecting...");
+
+      String password = getSavedPassword();
+
+      if (savedSSID.length() == 0) {
+        loadWiFiCredentials();
+      }
+
+      password = getSavedPassword();
+
+      if (savedSSID.length() > 0 &&
+          connectToWiFi(savedSSID, password)) {
+        showMessage("WIFI", "Connected successfully.");
+      }
+      else {
+        showMessage("WIFI", "Connection failed.");
+      }
+
+      delay(1000);
+      showHomeScreen();
+      break;
+    }
+
+    case 2:
+      clearWiFiCredentials();
+
+      showMessage("WIFI", "Saved network removed.");
+      delay(1000);
+
+      drawWiFiMenu();
+      break;
+
+    case 3:
+      showHomeScreen();
+      break;
+  }
+}
+
+// ============================================================
+// 27. HOME MENU ACTIONS
+// ============================================================
+
+void handleHomeSelect() {
+  switch (homeSelection) {
+    case 0:
+      questionText = "";
+      keyboardCursor = 0;
+
+      currentScreen = SCREEN_KEYBOARD;
+      drawKeyboardScreen();
+      break;
+
+    case 1:
+      openWiFiMenu();
+      break;
+
+    case 2:
+      startWiFiPortal();
+      break;
+  }
+}
+
+// ============================================================
+// 28. AI REQUEST FLOW
+// ============================================================
+
+void submitQuestion() {
+  if (questionText.length() == 0) {
+    beep(500, 100);
+    return;
+  }
+
+  showMessage(
+    "POCKEAI",
+    "Thinking..."
+  );
+
+  answerText = askGroq(questionText);
+
+  showAnswer();
+}
+
+// ============================================================
+// 29. BUTTON HANDLING
+// ============================================================
+
+void handleShortPress() {
+  beep();
+
+  switch (currentScreen) {
+    case SCREEN_HOME:
+      handleHomeSelect();
+      break;
+
+    case SCREEN_KEYBOARD:
+      handleKeyboardSelect();
+      break;
+
+    case SCREEN_ANSWER:
+      showHomeScreen();
+      break;
+
+    case SCREEN_WIFI_MENU:
+      handleWiFiMenuSelect();
+      break;
+
+    case SCREEN_PORTAL:
+      break;
+  }
+}
+
+void handleButton() {
+  bool down = digitalRead(JOY_SW) == LOW;
+
+  if (down && !buttonWasDown) {
+    buttonWasDown = true;
+    buttonDownAt = millis();
+    longPressHandled = false;
+  }
+
+  if (down && buttonWasDown && !longPressHandled) {
+    if (millis() - buttonDownAt >= LONG_PRESS_TIME) {
+      longPressHandled = true;
+
+      if (!portalActive) {
+        beep(2200, 100);
+        startWiFiPortal();
+      }
+    }
+  }
+
+  if (!down && buttonWasDown) {
+    buttonWasDown = false;
+
+    if (!longPressHandled) {
+      handleShortPress();
+    }
+  }
+}
+
+// ============================================================
+// 30. JOYSTICK NAVIGATION
+// ============================================================
+
+void handleJoystick() {
+  if (portalActive) return;
+
+  if (!joystickRepeatEvent()) return;
+
+  int direction = joystickDirection;
+
+  switch (currentScreen) {
+    case SCREEN_HOME:
+      if (direction == 3) {
+        homeSelection--;
+      }
+
+      if (direction == 4) {
+        homeSelection++;
+      }
+
+      homeSelection = constrain(
+        homeSelection,
+        0,
+        HOME_ITEM_COUNT - 1
+      );
+
+      drawHomeScreen();
+      break;
+
+    case SCREEN_KEYBOARD:
+      handleKeyboardMove(direction);
+      break;
+
+    case SCREEN_ANSWER:
+      if (direction == 3) {
+        scrollAnswer(-1);
+      }
+
+      if (direction == 4) {
+        scrollAnswer(1);
+      }
+
+      break;
+
+    case SCREEN_WIFI_MENU:
+      if (direction == 3) {
+        wifiSelection--;
+      }
+
+      if (direction == 4) {
+        wifiSelection++;
+      }
+
+      wifiSelection = constrain(
+        wifiSelection,
+        0,
+        3
+      );
+
+      drawWiFiMenu();
+      break;
+
+    case SCREEN_PORTAL:
+      break;
+  }
+}
+
+// ============================================================
+// 31. KEYBOARD SPECIAL CONTROLS
+// ============================================================
+
+void handleKeyboardSpecialInput() {
+  // Hold the joystick button to open Wi-Fi setup.
+  // Short press selects the highlighted character.
+  //
+  // Backspace and Send are available through
+  // the following directional shortcuts:
+  //
+  // Push left while at the first key:
+  // delete the last character.
+  //
+  // Push right while at the last key:
+  // submit the question.
+
+  if (currentScreen != SCREEN_KEYBOARD) return;
+
+  if (joystickDirection == 1 &&
+      keyboardCursor == 0 &&
+      questionText.length() > 0) {
+    questionText.remove(
+      questionText.length() - 1
+    );
+
+    drawKeyboardScreen();
+  }
+}
+
+// ============================================================
+// 32. SETUP
+// ============================================================
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(JOY_SW, INPUT_PULLUP);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  pinMode(LED_RED, OUTPUT);
+  pinMode(LED_GREEN, OUTPUT);
+  pinMode(LED_BLUE, OUTPUT);
+
+  pinMode(BATTERY_ADC, INPUT);
+
+  analogReadResolution(12);
+
+  analogWrite(LED_RED, 0);
+  analogWrite(LED_GREEN, 0);
+  analogWrite(LED_BLUE, 0);
+
+  setStatusLed(true);
+
+  SPI.begin(
+    TFT_SCLK,
+    -1,
+    TFT_MOSI,
+    TFT_CS
+  );
+
+  tft.init(170, 320);
+
+  tft.setRotation(1);
+
+  tft.fillScreen(COLOR_BG);
+
+  drawCenteredText(
+    55,
+    "POCKEAI",
+    COLOR_ORANGE,
+    3
+  );
+
+  drawCenteredText(
+    100,
+    "GROQ EDITION",
+    COLOR_WHITE,
+    1
+  );
+
+  delay(900);
+
+  updateBattery();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+
+  autoConnectWiFi();
+
+  showHomeScreen();
+
+  Serial.println("PockeAI firmware started.");
+}
+
+// ============================================================
+// 33. MAIN LOOP
+// ============================================================
+
+void loop() {
+  updateStatusLed();
+  updateBattery();
+
+  handleButton();
+  handleJoystick();
+
+  if (portalActive) {
+    serviceWiFiPortal();
+  }
+
+  delay(2);
+}
